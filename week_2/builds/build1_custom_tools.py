@@ -36,6 +36,7 @@ Before running, create a file called `sample.txt` with some text in it.
 import os
 import re
 import json
+import sys
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -46,7 +47,7 @@ client = OpenAI(
     api_key=os.environ["OPENROUTER_API_KEY"],
 )
 
-MODEL = "deepseek/deepseek-v4-flash:free"
+MODEL ="openrouter/free"
 
 SYSTEM_PROMPT = """You are a helpful file assistant with access to the following tools:
 
@@ -73,8 +74,22 @@ def read_file(path: str) -> dict:
     Return {"content": ..., "path": ...} on success.
     Return {"error": ...} if the file doesn't exist or can't be read.
     """
-    # TODO: implement using open() in a try/except
-    pass
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            return {
+                "content": file.read(),
+                "path": path,
+            } # a dictionary
+    except FileNotFoundError:
+        return {"error": f"File not found: {path}"}
+    except PermissionError:
+        return {"error": f"Permission denied: {path}"}
+    except IsADirectoryError:
+        return {"error": f"Path is a directory, not a file: {path}"}
+    except UnicodeDecodeError:
+        return {"error": f"Could not decode file as UTF-8: {path}"}
+    except OSError as e:
+        return {"error": f"Failed to read file '{path}': {e}"}
 
 
 def write_file(path: str, content: str) -> dict:
@@ -85,8 +100,24 @@ def write_file(path: str, content: str) -> dict:
 
     Hint: open(path, 'w') and then f.write(content).
     """
-    # TODO: implement
-    pass
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+            return {
+                "success":True,
+                "path": path,
+                "bytes_written":len(content.encode("utf-8"))
+            }
+    except FileNotFoundError:
+        return {"error": f"File not found: {path}"}
+    except PermissionError:
+        return {"error": f"Permission denied: {path}"}
+    except IsADirectoryError:
+        return {"error": f"Path is a directory, not a file: {path}"}
+    except UnicodeDecodeError:
+        return {"error": f"Could not decode file as UTF-8: {path}"}
+    except OSError as e:
+        return {"error": f"Failed to write file '{path}': {e}"}
 
 
 # ---------------------------------------------------------------------------
@@ -107,8 +138,26 @@ def parse_tool_call(response_text: str) -> dict | None:
 
     Hint: use re.search() with re.DOTALL to find the block, then json.loads() the body.
     """
-    # TODO: implement
-    pass
+    match = re.search(r"<tool_call>\s*(.*?)\s*</tool_call>", response_text, re.DOTALL)
+    if not match:
+        return None
+
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return None
+
+    if (
+        isinstance(data, dict)#checks if the given data is of type dict
+        and isinstance(data.get("name"), str)
+        and isinstance(data.get("arguments"), dict)
+    ):
+        return {
+            "name": data["name"],
+            "arguments": data["arguments"],
+        }
+
+    return None
 
 
 def strip_tool_call(response_text: str) -> str:
@@ -116,8 +165,8 @@ def strip_tool_call(response_text: str) -> str:
     Return the response text with any <tool_call>...</tool_call> block removed.
     Useful for printing the model's prose without the raw tag.
     """
-    # TODO: implement (re.sub is your friend)
-    pass
+    user_visible_text = re.sub(r"<tool_call>.*?</tool_call>", "", response_text, flags=re.DOTALL).strip()
+    return user_visible_text
 
 
 # ---------------------------------------------------------------------------
@@ -139,8 +188,15 @@ def dispatch(name: str, arguments: dict) -> str:
 
     Always return a string (json.dumps the result dict).
     """
-    # TODO: implement
-    pass
+    tool_fn=TOOL_REGISTRY.get(name)
+    if tool_fn is None:
+        return json.dumps({"error": f"Unknown tool: {name}"})
+    try:
+        result=tool_fn(**arguments)#runs the tool
+        return json.dumps(result)
+    except Exception as e:
+        return json.dumps({"error":str(e)})
+
 
 
 # ---------------------------------------------------------------------------
@@ -177,8 +233,29 @@ def run_agent(user_message: str) -> str:
     ]
 
     for iteration in range(MAX_ITERATIONS):
-        # TODO: call the model, parse the response, dispatch or return
-        pass
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+        )
+        assistant_text = response.choices[0].message.content or ""
+        print(f"[DEBUG] raw={repr(assistant_text)}", file=sys.stderr)
+        tool_call = parse_tool_call(assistant_text)
+        if tool_call is None:
+            return strip_tool_call(assistant_text)
+        
+        messages.append({"role": "assistant", "content": assistant_text})
+        #This is required so that on the next iteration of the loop, the model remembers why it is receiving a <tool_response>—without this line, the conversation history would look like you randomly sent tool output out of nowhere.
+        name = tool_call["name"]
+        arguments = tool_call["arguments"]
+
+        print(f"[iter {iteration + 1}] calling tool: {name}({arguments})", file=sys.stderr)
+        # makes it easier to follow later
+        result_json = dispatch(name, arguments)
+        messages.append({
+        "role": "user",
+        "content": f"<tool_response>\n{result_json}\n</tool_response>",
+        })
+
 
     return f"[Agent stopped after {MAX_ITERATIONS} iterations]"
 
