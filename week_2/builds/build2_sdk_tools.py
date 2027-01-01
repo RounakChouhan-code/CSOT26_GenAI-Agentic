@@ -23,6 +23,7 @@ Stretch goals (not required):
 
 import os
 import json
+import sys
 from openai import OpenAI
 from dotenv import load_dotenv
 
@@ -33,7 +34,7 @@ client = OpenAI(
     api_key=os.environ["OPENROUTER_API_KEY"],
 )
 
-MODEL = "deepseek/deepseek-v4-flash:free"
+MODEL = "openrouter/free"
 
 # ---------------------------------------------------------------------------
 # Tool schemas (the contract between you and the model)
@@ -101,8 +102,28 @@ def get_weather(city: str, unit: str = "celsius") -> dict:
     Return a dict like:
         {"city": city, "temperature": 28, "unit": unit, "condition": "partly cloudy"}
     """
-    # TODO: implement (hardcode some reasonable values)
-    pass
+    fake_data = {
+        "delhi": {"temp_c": 28, "condition": "partly cloudy"},
+        "jodhpur": {"temp_c": 31, "condition": "sunny"},
+        "mumbai": {"temp_c": 30, "condition": "humid"},
+        "san francisco": {"temp_c": 16, "condition": "foggy"},
+        "tokyo": {"temp_c": 18, "condition": "light rain"},
+        "london": {"temp_c": 12, "condition": "overcast"},
+    }
+    data =fake_data.get(city.lower())
+    if data is None:
+        return {"error": f"No weather data available for '{city}'"}
+    temp=data["temp_c"]
+
+    if unit.lower() == "fahrenheit":
+        temp = round((temp * 9 / 5) + 32)
+
+    return{
+        "city":city,
+        "temp":temp,
+        "unit":unit,
+        "condition":data["condition"],
+    }
 
 
 def calculate(expression: str) -> dict:
@@ -111,8 +132,12 @@ def calculate(expression: str) -> dict:
     Use eval() with restricted globals so imports and builtins are blocked.
     Return {"result": value} or {"error": message}.
     """
-    # TODO: implement
-    pass
+    allowed = {"abs": abs, "round": round, "min": min, "max": max}
+    try:
+        return {"result": eval(expression, {"__builtins__": {}}, allowed)} #eval(expression, globals, locals)
+    except Exception as e:
+        return {"error": str(e)}
+    
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +152,7 @@ TOOL_REGISTRY = {
 def dispatch(tool_call) -> str:
     """
     Execute a single tool_call object from the API response.
-
+                                                                 
     tool_call has:
         tool_call.function.name       (the tool name)
         tool_call.function.arguments  (a JSON string of arguments)
@@ -137,8 +162,18 @@ def dispatch(tool_call) -> str:
 
     Note: tool_call.function.arguments is a *string*, not a dict. Parse it first.
     """
-    # TODO: implement
-    pass
+    tool_fn=TOOL_REGISTRY.get(tool_call.function.name)
+    if tool_fn is None:
+            return json.dumps({"error": f"Unknown tool: {tool_call.function.name }"})
+    
+    try:
+        arguments=json.loads(tool_call.function.arguments)
+        result=tool_fn(**arguments)#runs the tool
+        return json.dumps(result)
+    except Exception as e:
+        return json.dumps({"error":str(e)})
+        
+
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +219,23 @@ def run_agent(user_message: str) -> str:
 
         # TODO: handle finish_reason == "tool_calls"
         # TODO: handle finish_reason == "stop"
-        pass
+        if finish_reason=="tool_calls":
+            messages.append(message)
+
+            for tool_call in message.tool_calls:
+                print(
+                    f"[tool] {tool_call.function.name}({tool_call.function.arguments})",
+                    file=sys.stderr,
+                )
+                result=dispatch(tool_call)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": result,
+                })
+        elif finish_reason == "stop":
+            return message.content or ""
+ 
 
     return f"[Agent stopped after {MAX_ITERATIONS} iterations without a final answer]"
 
